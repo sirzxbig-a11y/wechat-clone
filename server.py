@@ -184,6 +184,105 @@ def resign(mode):
     return {"ok": code == 0, "code": code, "output": output.strip()}
 
 
+def update_clone(bundle_id):
+    """用最新的主微信更新一个多开副本：保留原 bundle id / 应用名，重签，不碰聊天数据。"""
+    bid = (bundle_id or "").strip()
+    if not bid.startswith(CLONE_PREFIX) or bid == WORK_BUNDLE:
+        return {"ok": False, "output": "只能更新多开副本（不能更新主微信 / 工作微信）：%s" % bid}
+    if not os.path.isdir(MAIN_APP):
+        return {"ok": False, "output": "找不到主微信：%s" % MAIN_APP}
+
+    target = None
+    for d in glob.glob("/Applications/*.app"):
+        if plist_get(d, "CFBundleIdentifier") == bid:
+            target = d
+            break
+    if not target:
+        return {"ok": False, "output": "找不到副本：%s" % bid}
+    if target == MAIN_APP or target == WORK_APP:
+        return {"ok": False, "output": "目标不是多开副本：%s" % target}
+
+    run(["pkill", "-TERM", "-f", target], timeout=15)
+    time.sleep(1)
+    run(["pkill", "-KILL", "-f", target], timeout=15)
+
+    work = tempfile.mkdtemp(prefix="wechat-clone-update-")
+    tmp_app = os.path.join(work, os.path.basename(target))
+    try:
+        code, out, err = run(["ditto", MAIN_APP, tmp_app], timeout=300)
+        if code != 0:
+            return {"ok": False, "output": "复制主微信失败：%s%s" % (out, err)}
+        run(["chmod", "-R", "u+w", tmp_app], timeout=120)
+
+        code, out, err = run(["/usr/libexec/PlistBuddy", "-c",
+                              "Set :CFBundleIdentifier %s" % bid,
+                              os.path.join(tmp_app, "Contents", "Info.plist")], timeout=30)
+        if code != 0:
+            return {"ok": False, "output": "设置 bundle id 失败：%s%s" % (out, err)}
+
+        ent = os.path.join(work, "empty.plist")
+        with open(ent, "w") as f:
+            f.write('<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                    '<plist version="1.0"><dict/></plist>\n')
+
+        code, out, err = run(["codesign", "--force", "--deep", "--sign", "-",
+                              "--entitlements", ent, tmp_app], timeout=600)
+        if code != 0:
+            return {"ok": False, "output": "重签名失败：%s%s" % (out, err)}
+
+        code, out, err = run(["codesign", "--verify", "--deep", "--strict", tmp_app], timeout=120)
+        if code != 0:
+            return {"ok": False, "output": "签名校验失败：%s%s" % (out, err)}
+
+        bak = target + ".orig"
+        if os.path.exists(bak):
+            stamp = bak + "." + time.strftime("%Y%m%d-%H%M%S")
+            run(["mv", bak, stamp], timeout=60)
+        code, out, err = run(["mv", target, bak], timeout=60)
+        if code != 0:
+            return {"ok": False, "output": "备份旧副本失败：%s%s" % (out, err)}
+        code, out, err = run(["mv", tmp_app, target], timeout=60)
+        if code != 0:
+            run(["mv", bak, target], timeout=60)
+            return {"ok": False, "output": "替换副本失败：%s%s" % (out, err)}
+
+        ver = plist_get(target, "CFBundleShortVersionString") or "?"
+        return {"ok": True,
+                "output": "已更新并重签：%s (bundle: %s | v%s)\n原版已备份：%s"
+                          % (target, bid, ver, bak)}
+    finally:
+        run(["rm", "-rf", work], timeout=60)
+
+
+def update_all_clones():
+    """用最新的主微信更新并重签所有多开副本。"""
+    clones = list_clones()
+    if not clones:
+        return {"ok": True, "code": 0, "output": "没有多开副本需要更新。"}
+    outputs = []
+    ok = True
+    for c in clones:
+        r = update_clone(c["bundle_id"])
+        outputs.append(r.get("output", ""))
+        if not r.get("ok"):
+            ok = False
+    return {"ok": ok, "code": 0 if ok else 1, "output": "\n".join(o for o in outputs if o)}
+
+
+def resign_all():
+    """重签主微信 + 工作微信，然后用更新后的主微信更新所有多开副本。"""
+    base = resign("both")
+    output = base.get("output", "")
+    if not base.get("ok"):
+        return {"ok": False, "code": base.get("code", 1),
+                "output": (output + "\n主微信/工作微信重签失败，已中止副本更新。").strip()}
+    res = update_all_clones()
+    combined = (output + "\n" + res.get("output", "")).strip()
+    return {"ok": bool(res.get("ok")), "code": res.get("code", 0), "output": combined}
+
+
 def rollback(which):
     app = MAIN_APP if which == "main" else WORK_APP
     orig = app + ".orig"
@@ -308,6 +407,10 @@ def delete_clone(bundle_id):
     if code != 0:
         return {"ok": False, "output": "删除应用失败：%s%s" % (out, err)}
 
+    # 清理该副本的历史 .orig 备份
+    for bak in glob.glob(target + ".orig*"):
+        run(["rm", "-rf", bak], timeout=120)
+
     container = os.path.expanduser("~/Library/Containers/%s" % bid)
     data_note = "（未发现独立数据）"
     data_dir = os.path.join(container, "Data")
@@ -370,10 +473,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/resign":
             mode = params.get("mode", "both")
-            if mode not in ("main", "work", "both"):
+            if mode not in ("main", "work", "both", "all", "clones", "clone"):
                 self._send(400, json.dumps({"ok": False, "output": "非法参数 mode"}, ensure_ascii=False))
                 return
-            result = resign(mode)
+            if mode == "all":
+                result = resign_all()
+            elif mode == "clones":
+                result = update_all_clones()
+            elif mode == "clone":
+                result = update_clone(params.get("bundle_id", ""))
+            else:
+                result = resign(mode)
             result["status"] = get_status()
             self._send(200, json.dumps(result, ensure_ascii=False))
         elif path == "/api/rollback":

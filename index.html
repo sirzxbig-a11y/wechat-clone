@@ -72,6 +72,8 @@
   .mini-btn:hover{background:#dbe7fd}
   .mini-btn.danger{background:var(--red-l);color:var(--red)}
   .mini-btn.danger:hover{background:#fbd9da}
+  .mini-btn.ok{background:var(--green-l);color:var(--green)}
+  .mini-btn.ok:hover{background:#d6f0e2}
   .modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;z-index:100;padding:22px}
   .modal{background:#fff;border-radius:16px;padding:20px;max-width:360px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,.25);border:1px solid var(--line)}
   .modal-title{font-weight:700;font-size:16px;margin-bottom:8px}
@@ -126,9 +128,13 @@
   </section>
 
   <section class="card">
-    <div class="card-h"><div class="ico">🛠️</div><div><h2>操作</h2><div class="desc">更新完微信后，点一次「一键重签」即可</div></div></div>
+    <div class="card-h"><div class="ico">🛠️</div><div><h2>操作</h2><div class="desc">更新完微信后，点「一键重签全部」即可同步更新重签主微信、工作微信和所有多开副本</div></div></div>
     <div class="btns">
-      <button class="btn primary" onclick="action('both')">一键重签（主微信 + 工作微信）</button>
+      <button class="btn primary" onclick="action('all')">一键重签全部（主微信 + 工作微信 + 所有多开）</button>
+      <div class="btn-row">
+        <button class="btn ghost" onclick="action('both')">只重签主微信 + 工作微信</button>
+        <button class="btn ghost" onclick="action('clones')">只更新所有多开副本</button>
+      </div>
       <div class="btn-row">
         <button class="btn ghost" onclick="action('main')">只重签主微信</button>
         <button class="btn ghost" onclick="action('work')">只更新工作微信</button>
@@ -138,7 +144,7 @@
         <button class="btn ghost" onclick="rollback('work')">回滚工作微信</button>
       </div>
     </div>
-    <div class="hint">只在本机 <code>127.0.0.1</code> 运行，不对外网开放。第一次使用请先确保 <code>resign-wechat.sh</code> 与本工具在同一目录（或上一级目录）。</div>
+    <div class="hint">只在本机 <code>127.0.0.1</code> 运行，不对外网开放。更新多开副本只会替换应用本体并重签，<b>不会改动聊天数据和软链接</b>。</div>
   </section>
 
   <section class="card">
@@ -255,6 +261,7 @@ function renderClones(s){
         '<div class="meta">' + esc(c.bundle_id) + ' · v' + esc(c.version || '?') + '</div>' +
       '</div>' +
       '<div style="display:flex;gap:6px;flex-shrink:0">' +
+        '<button class="mini-btn ok" data-bid="' + esc(c.bundle_id) + '" data-label="' + esc(c.label) + '" onclick="updateClone(this.dataset.bid, this.dataset.label)">更新</button>' +
         '<button class="mini-btn" data-path="' + esc(c.path) + '" onclick="openApp(this.dataset.path)">打开</button>' +
         '<button class="mini-btn danger" data-bid="' + esc(c.bundle_id) + '" data-label="' + esc(c.label) + '" onclick="deleteClone(this.dataset.bid, this.dataset.label)">删除</button>' +
       '</div>' +
@@ -294,7 +301,7 @@ function fmtLog(out){
   return String(out || '').split('\n').map(function(l){
     const t = esc(l);
     if (/错误|失败|abort|not found|不存在|异常/.test(l)) return '<span class="err">' + t + '</span>';
-    if (/完成|已安装|已备份|校验通过|ad-hoc|已创建|已删除|已沿用/.test(l)) return '<span class="ok">' + t + '</span>';
+    if (/完成|已安装|已备份|已更新|校验通过|ad-hoc|已创建|已删除|已沿用/.test(l)) return '<span class="ok">' + t + '</span>';
     if (/^\s*\[/.test(l)) return '<span class="dim">' + t + '</span>';
     return t;
   }).join('\n');
@@ -307,6 +314,25 @@ async function action(mode){
     const r = await fetch('/api/resign', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({mode: mode})
+    });
+    const j = await r.json();
+    $('log').innerHTML = fmtLog(j.output || '(无输出)');
+    if (j.status) applyStatus(j.status);
+  } catch (e) {
+    $('log').innerHTML = '<span class="err">请求失败：' + esc(e.message) + '</span>';
+  } finally {
+    setBusy(false);
+    refresh();
+  }
+}
+
+async function updateClone(bid, label){
+  setBusy(true);
+  $('log').innerHTML = '正在更新并重签「' + esc(label) + '」…';
+  try {
+    const r = await fetch('/api/resign', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({mode: 'clone', bundle_id: bid})
     });
     const j = await r.json();
     $('log').innerHTML = fmtLog(j.output || '(无输出)');
