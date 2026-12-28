@@ -36,6 +36,13 @@
   .card-h .ico{font-size:19px;line-height:1;width:30px;height:30px;display:flex;align-items:center;justify-content:center;background:var(--card2);border-radius:9px}
   .card-h h2{font-size:15px;font-weight:700}
   .card-h .desc{font-size:12px;color:var(--muted);margin-top:2px}
+  .refresh-btn{appearance:none;border:1px solid var(--line);background:var(--card2);color:var(--text);border-radius:999px;padding:7px 12px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex-shrink:0;transition:.15s}
+  .refresh-btn:hover{background:#eef1f6}
+  .refresh-btn:disabled{opacity:.55;cursor:not-allowed}
+  .refresh-btn .spin{display:inline-block}
+  .refresh-btn.spinning .spin{animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .updated{font-size:11.5px;color:var(--muted);margin-top:8px;text-align:right;line-height:1.4}
   .row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 0;border-top:1px solid var(--line)}
   .row:first-of-type{border-top:none;padding-top:4px}
   .row .name{font-size:13.5px;font-weight:600}
@@ -97,8 +104,13 @@
   </header>
 
   <section class="card">
-    <div class="card-h"><div class="ico">🪟</div><div><h2>微信应用</h2><div class="desc">主微信 / 工作微信 / 所有多开副本，都会同步显示</div></div></div>
+    <div class="card-h">
+      <div class="ico">🪟</div>
+      <div style="flex:1;min-width:0"><h2>微信应用</h2><div class="desc">主微信 / 工作微信 / 所有多开副本（每 10 秒自动检测）</div></div>
+      <button class="refresh-btn" id="refresh-btn" onclick="refresh(true)" title="重新检测微信版本与签名状态"><span class="spin">↻</span>刷新状态</button>
+    </div>
     <div id="apps"></div>
+    <div class="updated" id="updated">等待检测…</div>
   </section>
 
   <section class="card">
@@ -208,7 +220,7 @@ function renderDataOptions(s){
 }
 
 function sigInfo(sig){
-  if (sig === 'appstore') return {text:'App Store 沙盒版', cls:'bad'};
+  if (sig === 'appstore') return {text:'需重签（App Store 沙盒版）', cls:'bad'};
   if (sig === 'adhoc') return {text:'ad-hoc 已重签', cls:'ok'};
   return {text:'未知签名', cls:'gray'};
 }
@@ -278,23 +290,36 @@ function applyStatus(s){
   const list = (s && s.instances) || [];
   const hasMain = list.some(function(a){ return a.bundle_id === 'com.tencent.xinWeChat'; });
   const anySandbox = list.some(function(a){ return a.signature === 'appstore'; });
+  const anyUnknown = list.some(function(a){ return a.signature !== 'appstore' && a.signature !== 'adhoc'; });
   if (!hasMain) { h.textContent = '未检测到微信'; h.className = 'pill bad'; }
   else if (anySandbox) { h.textContent = '需要重签'; h.className = 'pill warn'; }
+  else if (anyUnknown) { h.textContent = '签名状态未知'; h.className = 'pill warn'; }
   else { h.textContent = '✓ 已就绪'; h.className = 'pill ok'; }
 }
 
-async function refresh(){
+let isBusy = false;
+
+async function refresh(manual){
+  if (isBusy) return;
+  const btn = $('refresh-btn');
+  if (manual && btn) { btn.disabled = true; btn.classList.add('spinning'); }
   try {
     const r = await fetch('/api/status', {cache:'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     applyStatus(await r.json());
+    $('updated').textContent = '最后检测 ' + new Date().toLocaleTimeString('zh-CN', {hour12:false}) + ' · 每 10 秒自动更新';
   } catch (e) {
     $('health').textContent = '连接失败';
     $('health').className = 'pill bad';
+    $('updated').textContent = '检测失败，稍后自动重试';
+  } finally {
+    if (manual && btn) { btn.disabled = false; btn.classList.remove('spinning'); }
   }
 }
 
 function setBusy(b){
-  document.querySelectorAll('.btn, .mini-btn, .seg-btn').forEach(function(x){ x.disabled = b; });
+  isBusy = b;
+  document.querySelectorAll('.btn, .mini-btn, .seg-btn, .refresh-btn').forEach(function(x){ x.disabled = b; });
 }
 
 function fmtLog(out){
@@ -421,6 +446,13 @@ async function openApp(path){
 }
 
 refresh();
+setInterval(function(){
+  if (!isBusy && document.visibilityState === 'visible') refresh();
+}, 10000);
+window.addEventListener('focus', function(){ if (!isBusy) refresh(); });
+document.addEventListener('visibilitychange', function(){
+  if (document.visibilityState === 'visible' && !isBusy) refresh();
+});
 </script>
 </body>
 </html>
