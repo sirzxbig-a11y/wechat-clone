@@ -11,6 +11,7 @@ import glob
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -34,6 +35,8 @@ SCRIPT = next((p for p in SCRIPT_CANDIDATES if os.path.isfile(p)), SCRIPT_CANDID
 MAIN_BUNDLE = "com.tencent.xinWeChat"
 WORK_BUNDLE = "com.mywork.wechat"
 CLONE_PREFIX = "com.mywork.wechat"
+CLONE_RE = re.compile(r"^com\.mywork\.wechat\d+$")
+META_PATH = os.path.expanduser("~/Library/Application Support/WeChatResign/clones.json")
 
 MAIN_APP = "/Applications/WeChat.app"
 WORK_APP = "/Applications/工作微信.app"
@@ -157,6 +160,70 @@ def list_clones():
             if i["bundle_id"].startswith(CLONE_PREFIX) and i["bundle_id"] != WORK_BUNDLE]
 
 
+def _load_clone_meta():
+    try:
+        with open(META_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_clone_meta(meta):
+    try:
+        os.makedirs(os.path.dirname(META_PATH), exist_ok=True)
+        with open(META_PATH, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _remember_name(bid, name):
+    meta = _load_clone_meta()
+    meta[bid] = name
+    _save_clone_meta(meta)
+
+
+def _forget_name(bid):
+    meta = _load_clone_meta()
+    if bid in meta:
+        meta.pop(bid, None)
+        _save_clone_meta(meta)
+
+
+def is_clone_bundle(bid):
+    return bool(CLONE_RE.match(bid or ""))
+
+
+def list_orphans(meta=None):
+    """找出应用本体不存在、但容器/聊天数据还残留的工作微信或多开副本。"""
+    if meta is None:
+        meta = _load_clone_meta()
+    installed = set()
+    for d in glob.glob("/Applications/*.app"):
+        bid = plist_get(d, "CFBundleIdentifier")
+        if bid:
+            installed.add(bid)
+    items = []
+    base = os.path.expanduser("~/Library/Containers")
+    for p in glob.glob(os.path.join(base, "com.mywork.wechat*")):
+        bid = os.path.basename(p)
+        if not (bid == WORK_BUNDLE or is_clone_bundle(bid)):
+            continue
+        if bid in installed:
+            continue
+        doc = os.path.join(p, "Data", "Documents")
+        has_data = os.path.isdir(os.path.join(doc, "app_data")) or os.path.lexists(os.path.join(doc, "xwechat_files"))
+        if not has_data:
+            continue
+        label = meta.get(bid) or ("工作微信" if bid == WORK_BUNDLE
+                                  else "微信副本" + bid.replace(CLONE_PREFIX, ""))
+        items.append({"bundle_id": bid, "label": label, "container": p,
+                      "data": data_for(bid), "missing_app": True})
+    items.sort(key=lambda x: x["bundle_id"])
+    return items
+
+
 def next_bundle_id():
     existing = set()
     for d in glob.glob("/Applications/*.app"):
@@ -172,10 +239,22 @@ def next_bundle_id():
 
 
 def get_status():
+    instances = list_instances()
+    meta = _load_clone_meta()
+    changed = False
+    for i in instances:
+        if is_clone_bundle(i["bundle_id"]) and meta.get(i["bundle_id"]) != i["label"]:
+            meta[i["bundle_id"]] = i["label"]
+            changed = True
+    if changed:
+        _save_clone_meta(meta)
+    clones = [i for i in instances
+              if i["bundle_id"].startswith(CLONE_PREFIX) and i["bundle_id"] != WORK_BUNDLE]
     return {
         "script": SCRIPT if os.path.isfile(SCRIPT) else None,
-        "instances": list_instances(),
-        "clones": list_clones(),
+        "instances": instances,
+        "clones": clones,
+        "orphans": list_orphans(meta),
         "main": app_status(MAIN_APP),
         "work": app_status(WORK_APP),
     }
@@ -385,6 +464,7 @@ def create_clone(name, bundle_id=None, data_from=None):
         if notes:
             msg += "\n" + "\n".join(notes)
         msg += "\n到「应用程序」双击打开，登录你要开的账号即可。"
+        _remember_name(bid, name)
         return {"ok": True, "app": target, "bundle_id": bid, "output": msg}
     finally:
         run(["rm", "-rf", work], timeout=60)
@@ -426,7 +506,31 @@ def delete_clone(bundle_id):
         else:
             data_note = "（应用已删除；聊天数据部分未能清除，可忽略）"
 
+    _forget_name(bid)
     return {"ok": True, "output": "已删除副本：%s\n%s" % (target, data_note)}
+
+
+def rebuild_missing(bundle_id, name=None):
+    """应用本体丢失但数据容器还在时，用当前主微信按原 bundle id 重建应用本体。"""
+    bid = (bundle_id or "").strip()
+    if not (bid == WORK_BUNDLE or is_clone_bundle(bid)):
+        return {"ok": False, "output": "只能重建工作微信或多开副本：%s" % bid}
+    for inst in list_instances():
+        if inst["bundle_id"] == bid:
+            return {"ok": False, "output": "该实例的应用本体已经存在，无需重建：%s" % inst["path"]}
+    container = os.path.expanduser("~/Library/Containers/%s" % bid)
+    if not os.path.isdir(container):
+        return {"ok": False, "output": "找不到该实例的数据容器：%s" % container}
+    meta = _load_clone_meta()
+    if bid == WORK_BUNDLE:
+        target_name = "工作微信"
+    else:
+        target_name = (name or meta.get(bid) or ("微信副本" + bid.replace(CLONE_PREFIX, ""))).strip()
+    r = create_clone(target_name, bundle_id=bid, data_from=None)
+    if r.get("ok"):
+        r["output"] = ("已重建缺失的实例：%s\nbundle id: %s\n原聊天数据容器已保留并继续使用，数据软链接未改动。\n%s"
+                       % (r.get("app"), bid, r.get("output", "")))
+    return r
 
 
 def open_app(app):
@@ -822,6 +926,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/open":
             app = params.get("path", "")
             result = open_app(app)
+            self._send(200, json.dumps(result, ensure_ascii=False))
+        elif path == "/api/rebuild":
+            bid = params.get("bundle_id", "")
+            result = rebuild_missing(bid, params.get("name"))
+            result["status"] = get_status()
             self._send(200, json.dumps(result, ensure_ascii=False))
         elif path == "/api/data_operation":
             op = params.get("op", "")

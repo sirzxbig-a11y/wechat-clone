@@ -113,6 +113,11 @@
     <div class="updated" id="updated">等待检测…</div>
   </section>
 
+  <section class="card" id="orphan-card" style="display:none">
+    <div class="card-h"><div class="ico">🧩</div><div><h2>缺失的应用本体</h2><div class="desc">检测到聊天数据还在但应用本体不见了，可一键用当前主微信重建并接回原数据</div></div></div>
+    <div id="orphans"></div>
+  </section>
+
   <section class="card">
     <div class="card-h"><div class="ico">🔗</div><div><h2>聊天数据</h2><div class="desc">每个实例的聊天数据目录，跟随实例增减</div></div></div>
     <div id="data"></div>
@@ -367,11 +372,29 @@ function renderClones(s){
   }).join('');
 }
 
+function renderOrphans(s){
+  const list = (s && s.orphans) || [];
+  const card = $('orphan-card');
+  if (card) card.style.display = list.length ? 'block' : 'none';
+  const el = $('orphans');
+  if (!el) return;
+  if (!list.length) { el.innerHTML = ''; return; }
+  el.innerHTML = list.map(function(o){
+    const tgt = (o.data && o.data.target) || '数据容器仍在';
+    return '<div class="row"><div style="min-width:0">' +
+      '<div class="name">' + esc(o.label) + '</div>' +
+      '<div class="meta">' + esc(o.bundle_id) + '</div>' +
+      '<div class="meta">' + esc(tgt) + '</div>' +
+    '</div><button class="mini-btn ok" data-bid="' + esc(o.bundle_id) + '" data-label="' + esc(o.label) + '" onclick="rebuildMissing(this.dataset.bid, this.dataset.label)">重建应用</button></div>';
+  }).join('');
+}
+
 function applyStatus(s){
   lastStatus = s;
   $('apps').innerHTML = renderInstances(s);
   $('data').innerHTML = renderData(s);
   $('clones').innerHTML = renderClones(s);
+  renderOrphans(s);
   renderDataOptions(s);
   renderOpInstances(s);
   const h = $('health');
@@ -379,9 +402,11 @@ function applyStatus(s){
   const hasMain = list.some(function(a){ return a.bundle_id === 'com.tencent.xinWeChat'; });
   const anySandbox = list.some(function(a){ return a.signature === 'appstore'; });
   const anyUnknown = list.some(function(a){ return a.signature !== 'appstore' && a.signature !== 'adhoc'; });
+  const orphanCount = ((s && s.orphans) || []).length;
   if (!hasMain) { h.textContent = '未检测到微信'; h.className = 'pill bad'; }
   else if (anySandbox) { h.textContent = '需要重签'; h.className = 'pill warn'; }
   else if (anyUnknown) { h.textContent = '签名状态未知'; h.className = 'pill warn'; }
+  else if (orphanCount) { h.textContent = '有实例缺失应用'; h.className = 'pill warn'; }
   else { h.textContent = '✓ 已就绪'; h.className = 'pill ok'; }
 }
 
@@ -534,6 +559,29 @@ async function openApp(path){
       body: JSON.stringify({path: path})
     });
   } catch (e) {}
+}
+
+async function rebuildMissing(bid, label){
+  const yes = await askConfirm('重建应用本体',
+    '检测到「' + label + '」的应用本体不见了，但聊天数据还在。\n' +
+    '将用当前主微信重建应用（原 bundle id: ' + bid + '），并继续使用原有数据与软链接。\n\n是否继续？');
+  if (!yes) return;
+  setBusy(true);
+  $('log').innerHTML = '正在重建应用本体…';
+  try {
+    const r = await fetch('/api/rebuild', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({bundle_id: bid, name: label})
+    });
+    const j = await r.json();
+    $('log').innerHTML = fmtLog(j.output || '(无输出)');
+    if (j.status) applyStatus(j.status);
+  } catch (e) {
+    $('log').innerHTML = '<span class="err">请求失败：' + esc(e.message) + '</span>';
+  } finally {
+    setBusy(false);
+    refresh();
+  }
 }
 
 async function chooseOpFolder(){
