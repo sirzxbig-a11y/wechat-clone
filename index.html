@@ -119,6 +119,29 @@
   </section>
 
   <section class="card">
+    <div class="card-h"><div class="ico">🗂️</div><div><h2>聊天数据工具</h2><div class="desc">备份 / 搬家 / 恢复数据 / 仅链接（重签名请用下方「操作」区）</div></div></div>
+    <div class="field-label" style="margin-top:12px">选择微信实例</div>
+    <select id="op-instance" class="select" onchange="updateOpCurrent()"></select>
+    <div class="hint" id="op-current" style="margin-top:6px">—</div>
+    <div class="field-label">选择要执行的操作</div>
+    <div class="seg" style="margin-top:0">
+      <button class="seg-btn active" id="op-backup" onclick="setDataOp('backup')">备份</button>
+      <button class="seg-btn" id="op-move" onclick="setDataOp('move')">搬家</button>
+      <button class="seg-btn" id="op-restore" onclick="setDataOp('restore')">恢复数据</button>
+      <button class="seg-btn" id="op-link" onclick="setDataOp('link')">仅链接</button>
+    </div>
+    <div class="field-label" id="op-path-label">备份保存目录</div>
+    <div class="create-row" style="margin-top:0">
+      <input id="op-path" class="input" type="text" placeholder="例如 /Volumes/SSD_1" />
+      <button class="btn ghost" onclick="chooseOpFolder()">选择目录</button>
+    </div>
+    <div class="hint" id="op-hint"></div>
+    <div class="btns" style="margin-top:12px">
+      <button class="btn primary" onclick="startDataOp()">开始处理</button>
+    </div>
+  </section>
+
+  <section class="card">
     <div class="card-h"><div class="ico">➕</div><div><h2>多开</h2><div class="desc">新建一个微信副本，使用独立数据，可登录另一个账号</div></div></div>
 
     <div class="seg">
@@ -200,6 +223,9 @@ function closeModal(ok){
 }
 
 let dataMode = 'fresh';
+let dataOp = 'backup';
+let lastStatus = null;
+
 function setDataMode(m){
   dataMode = m;
   $('seg-fresh').classList.toggle('active', m === 'fresh');
@@ -217,6 +243,66 @@ function renderDataOptions(s){
     return '<option value="' + esc(a.bundle_id) + '">' + esc(a.label) + ' — ' + esc(tgt) + '</option>';
   }).join('');
   if (cur && list.some(function(a){ return a.bundle_id === cur; })) sel.value = cur;
+}
+
+const OP_CFG = {
+  backup: {
+    label: '备份保存目录',
+    hint: '会在所选目录下新建 WeChat_实例名_时间 文件夹，里面保存完整的 xwechat_files 备份。',
+    ph: '例如 /Volumes/SSD_1'
+  },
+  move: {
+    label: '新数据所在目录',
+    hint: '会把当前聊天数据复制到该目录下的 xwechat_files 并切换软链接；旧数据会保留备份，不会自动删除。',
+    ph: '例如 /Volumes/SSD_1/WeChatData'
+  },
+  restore: {
+    label: '选择要恢复的备份目录',
+    hint: '选择包含 xwechat_files 的备份文件夹（也可以直接选 xwechat_files）；恢复前会自动保留当前数据。',
+    ph: '例如 /Volumes/SSD_1/WeChat_主微信_20260101_120000'
+  },
+  link: {
+    label: '选择要链接的已有数据目录',
+    hint: '把软链接直接指向已有聊天数据目录，不复制数据；旧数据会保留。',
+    ph: '例如 /Volumes/SSD_1/xwechat_files'
+  }
+};
+
+function setDataOp(op){
+  dataOp = op;
+  ['backup', 'move', 'restore', 'link'].forEach(function(k){
+    const b = $('op-' + k);
+    if (b) b.classList.toggle('active', k === op);
+  });
+  const c = OP_CFG[op];
+  if (c) {
+    $('op-path-label').textContent = c.label;
+    $('op-hint').textContent = c.hint;
+    $('op-path').placeholder = c.ph;
+  }
+}
+
+function renderOpInstances(s){
+  const sel = $('op-instance');
+  if (!sel) return;
+  const list = (s && s.instances) || [];
+  const cur = sel.value;
+  sel.innerHTML = list.map(function(a){
+    return '<option value="' + esc(a.bundle_id) + '">' + esc(a.label) + ' — v' + esc(a.version) + '</option>';
+  }).join('');
+  if (cur && list.some(function(a){ return a.bundle_id === cur; })) sel.value = cur;
+  updateOpCurrent();
+}
+
+function updateOpCurrent(){
+  const el = $('op-current');
+  const sel = $('op-instance');
+  if (!el || !sel) return;
+  const list = (lastStatus && lastStatus.instances) || [];
+  const a = list.find(function(x){ return x.bundle_id === sel.value; });
+  if (!a) { el.textContent = '当前数据：—'; return; }
+  const d = a.data || {};
+  el.textContent = '当前数据：' + (d.target || '未创建') + (d.kind ? '（' + d.kind + '）' : '');
 }
 
 function sigInfo(sig){
@@ -282,10 +368,12 @@ function renderClones(s){
 }
 
 function applyStatus(s){
+  lastStatus = s;
   $('apps').innerHTML = renderInstances(s);
   $('data').innerHTML = renderData(s);
   $('clones').innerHTML = renderClones(s);
   renderDataOptions(s);
+  renderOpInstances(s);
   const h = $('health');
   const list = (s && s.instances) || [];
   const hasMain = list.some(function(a){ return a.bundle_id === 'com.tencent.xinWeChat'; });
@@ -320,6 +408,9 @@ async function refresh(manual){
 function setBusy(b){
   isBusy = b;
   document.querySelectorAll('.btn, .mini-btn, .seg-btn, .refresh-btn').forEach(function(x){ x.disabled = b; });
+  const opSel = $('op-instance'), opPath = $('op-path');
+  if (opSel) opSel.disabled = b;
+  if (opPath) opPath.disabled = b;
 }
 
 function fmtLog(out){
@@ -445,6 +536,91 @@ async function openApp(path){
   } catch (e) {}
 }
 
+async function chooseOpFolder(){
+  const prompts = {
+    backup: '选择备份保存目录',
+    move: '选择新数据所在目录',
+    restore: '选择要恢复的备份目录',
+    link: '选择要链接的已有数据目录'
+  };
+  try {
+    const r = await fetch('/api/choose_folder', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({prompt: prompts[dataOp] || '选择目录'})
+    });
+    const j = await r.json();
+    if (j.ok && j.path) $('op-path').value = j.path;
+  } catch (e) {
+    $('log').innerHTML = '<span class="err">选择目录失败：' + esc(e.message) + '</span>';
+  }
+}
+
+async function waitJob(id){
+  let last = '';
+  let fails = 0;
+  while (true) {
+    await new Promise(function(resolve){ setTimeout(resolve, 1000); });
+    try {
+      const resp = await fetch('/api/job?id=' + encodeURIComponent(id), {cache: 'no-store'});
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const data = await resp.json();
+      fails = 0;
+      const job = data.job;
+      if (!job) { $('log').innerHTML = '<span class="err">任务不存在（工具可能已重启）</span>'; return; }
+      if (job.output && job.output !== last) {
+        last = job.output;
+        $('log').innerHTML = fmtLog(last);
+      }
+      if (job.status === 'done') {
+        $('log').innerHTML = fmtLog(job.output || '(无输出)');
+        return;
+      }
+    } catch (e) {
+      fails += 1;
+      if (fails >= 30) {
+        $('log').innerHTML = '<span class="err">获取任务进度失败：' + esc(e.message) + '</span>';
+        return;
+      }
+    }
+  }
+}
+
+async function startDataOp(){
+  const bid = $('op-instance').value;
+  const path = ($('op-path').value || '').trim();
+  if (!bid) { $('log').innerHTML = '<span class="err">请选择微信实例</span>'; return; }
+  if (!path) { $('log').innerHTML = '<span class="err">请填写或选择目录路径</span>'; return; }
+  const names = {backup: '备份', move: '搬家', restore: '恢复数据', link: '仅链接'};
+  const messages = {
+    backup: '将先退出共享该数据的微信实例，然后把聊天数据备份到所选目录。数据量大时可能需要较长时间。',
+    move: '将先退出共享该数据的微信实例，然后把聊天数据复制到新目录并切换软链接。旧数据会保留备份，不会自动删除。',
+    restore: '将先退出共享该数据的微信实例，然后用所选备份恢复聊天数据；当前数据会保留为 .old 备份。',
+    link: '将先退出共享该数据的微信实例，然后把软链接指向所选已有数据目录（不复制数据），旧数据会保留。'
+  };
+  const yes = await askConfirm('确认' + names[dataOp], messages[dataOp] + '\n\n是否继续？');
+  if (!yes) return;
+  setBusy(true);
+  $('log').innerHTML = '正在启动任务…';
+  try {
+    const r = await fetch('/api/data_operation', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({op: dataOp, bundle_id: bid, path: path})
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      $('log').innerHTML = fmtLog(j.output || '启动失败');
+      return;
+    }
+    await waitJob(j.job);
+  } catch (e) {
+    $('log').innerHTML = '<span class="err">请求失败：' + esc(e.message) + '</span>';
+  } finally {
+    setBusy(false);
+    refresh();
+  }
+}
+
+setDataOp('backup');
 refresh();
 setInterval(function(){
   if (!isBusy && document.visibilityState === 'visible') refresh();

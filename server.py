@@ -11,11 +11,14 @@ import glob
 import http.server
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
+import uuid
 import webbrowser
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -76,13 +79,15 @@ def link_target(path):
 def data_for(bid):
     """返回某个 bundle id 的聊天数据目录信息。"""
     base = os.path.expanduser("~/Library/Containers/%s/Data/Documents" % bid)
-    if os.path.islink(base):
-        return {"path": base, "target": link_target(base), "kind": "Documents"}
     files = os.path.join(base, "xwechat_files")
     if os.path.islink(files):
         return {"path": files, "target": link_target(files), "kind": "xwechat_files"}
     if os.path.isdir(files):
+        if os.path.islink(base):
+            return {"path": files, "target": link_target(base), "kind": "Documents"}
         return {"path": files, "target": "(真实目录)", "kind": "xwechat_files"}
+    if os.path.islink(base):
+        return {"path": base, "target": link_target(base), "kind": "Documents"}
     return {"path": files, "target": None, "kind": "xwechat_files"}
 
 
@@ -431,6 +436,305 @@ def open_app(app):
     return {"ok": True, "output": "已打开：%s" % app}
 
 
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+
+def find_instance(bid):
+    for inst in list_instances():
+        if inst["bundle_id"] == bid:
+            return inst
+    return None
+
+
+def _expand_path(p):
+    return os.path.abspath(os.path.expanduser((p or "").strip()))
+
+
+def _safe_name(name):
+    return "".join(c for c in (name or "WeChat") if c not in '/\\:*?"<>|\n\r\t') or "WeChat"
+
+
+def _is_inside(child, parent):
+    try:
+        c, p = os.path.realpath(child), os.path.realpath(parent)
+        return os.path.commonpath([c, p]) == p
+    except Exception:
+        return False
+
+
+def _instances_sharing_root(bid):
+    root = data_root_for(bid)
+    group = [i for i in list_instances() if data_root_for(i["bundle_id"]) == root]
+    return root, group
+
+
+def _source_data_root(path):
+    """接受“包含 xwechat_files 的文件夹”或 xwechat_files 目录本身。"""
+    p = _expand_path(path)
+    if not p or not os.path.isdir(p):
+        return None
+    cand = os.path.join(p, "xwechat_files")
+    if os.path.isdir(cand):
+        return os.path.realpath(cand)
+    if os.path.basename(os.path.normpath(p)) == "xwechat_files":
+        return os.path.realpath(p)
+    try:
+        names = os.listdir(p)
+    except Exception:
+        names = []
+    if any(n == "all_users" or n.startswith("wxid_") for n in names):
+        return os.path.realpath(p)
+    return None
+
+
+def _check_space(src_root, dest_parent):
+    code, out, _ = run(["du", "-sk", src_root], timeout=180)
+    if code != 0:
+        return
+    try:
+        need_kb = int(out.split()[0])
+    except Exception:
+        return
+    free = shutil.disk_usage(dest_parent).free
+    if free < need_kb * 1024 + 100 * 1024 * 1024:
+        raise RuntimeError("目标磁盘空间不足：需要约 %.1f GB，可用约 %.1f GB"
+                           % (need_kb / 1048576.0, free / 1073741824.0))
+
+
+def _quit_instances(instances):
+    names = []
+    for inst in instances:
+        names.append(inst["label"])
+        run(["pkill", "-TERM", "-f", inst["path"]], timeout=15)
+    time.sleep(2)
+    for inst in instances:
+        run(["pkill", "-KILL", "-f", inst["path"]], timeout=15)
+    return names
+
+
+def _switch_group_links(group, new_root):
+    notes = []
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    for inst in group:
+        bid = inst["bundle_id"]
+        link = os.path.expanduser("~/Library/Containers/%s/Data/Documents/xwechat_files" % bid)
+        parent = os.path.dirname(link)
+        if not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        if os.path.islink(link):
+            old_target = os.readlink(link)
+            notes.append("%s: 原软链接 -> %s" % (inst["label"], old_target))
+            os.unlink(link)
+        elif os.path.isdir(link):
+            old_backup = link + ".old_" + stamp
+            n = 1
+            while os.path.lexists(old_backup):
+                old_backup = link + ".old_%s_%d" % (stamp, n)
+                n += 1
+            os.rename(link, old_backup)
+            notes.append("%s: 旧数据已保留在 %s" % (inst["label"], old_backup))
+        elif os.path.lexists(link):
+            raise RuntimeError("无法处理数据路径：%s" % link)
+        os.symlink(new_root, link)
+        notes.append("%s: 已链接 -> %s" % (inst["label"], new_root))
+    return notes
+
+
+def data_backup(bid, dest, stage):
+    inst = find_instance(bid)
+    if not inst:
+        return {"ok": False, "output": "找不到实例：%s" % bid}
+    root, group = _instances_sharing_root(bid)
+    if not os.path.isdir(root):
+        return {"ok": False, "output": "当前聊天数据目录不存在：%s" % root}
+    dest = _expand_path(dest)
+    if _is_inside(dest, root):
+        return {"ok": False, "output": "备份保存目录不能放在正在使用的聊天数据目录内"}
+    try:
+        os.makedirs(dest, exist_ok=True)
+    except Exception as e:
+        return {"ok": False, "output": "无法创建备份目录：%s" % e}
+    if not os.path.isdir(dest):
+        return {"ok": False, "output": "备份保存路径不是目录：%s" % dest}
+
+    stage("正在退出相关微信实例：%s" % "、".join(i["label"] for i in group))
+    names = _quit_instances(group)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    backup_root = os.path.join(dest, "WeChat_%s_%s" % (_safe_name(inst["label"]), stamp))
+    n = 1
+    while os.path.lexists(backup_root):
+        backup_root = os.path.join(dest, "WeChat_%s_%s_%d" % (_safe_name(inst["label"]), stamp, n))
+        n += 1
+    try:
+        os.makedirs(backup_root, exist_ok=False)
+    except Exception as e:
+        return {"ok": False, "output": "无法创建备份文件夹：%s" % e}
+    target = os.path.join(backup_root, "xwechat_files")
+    stage("正在备份聊天数据到 %s（数据量大时可能需要较长时间）..." % backup_root)
+    code, out, err = run(["ditto", root, target], timeout=None)
+    if code != 0:
+        run(["rm", "-rf", backup_root], timeout=120)
+        return {"ok": False, "output": "备份失败：%s%s" % (out, err)}
+    try:
+        with open(os.path.join(backup_root, "wechat_backup_info.json"), "w", encoding="utf-8") as f:
+            json.dump({"label": inst["label"], "bundle_id": bid, "source": root,
+                       "created": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return {"ok": True, "output": "备份完成：%s\n数据目录：%s\n已退出实例：%s（操作完成后请重新打开微信）"
+                                  % (backup_root, target, "、".join(names))}
+
+
+def data_move(bid, dest, stage):
+    inst = find_instance(bid)
+    if not inst:
+        return {"ok": False, "output": "找不到实例：%s" % bid}
+    root, group = _instances_sharing_root(bid)
+    if not os.path.isdir(root):
+        return {"ok": False, "output": "当前聊天数据目录不存在：%s" % root}
+    dest = _expand_path(dest)
+    if not dest:
+        return {"ok": False, "output": "请输入目标目录"}
+    if os.path.basename(os.path.normpath(dest)) == "xwechat_files":
+        final_root = dest
+        dest_parent = os.path.dirname(dest)
+    else:
+        dest_parent = dest
+        final_root = os.path.join(dest, "xwechat_files")
+    if os.path.realpath(final_root) == os.path.realpath(root) or _is_inside(final_root, root):
+        return {"ok": False, "output": "目标位置不能是当前数据目录或位于当前数据目录内"}
+    try:
+        os.makedirs(dest_parent, exist_ok=True)
+    except Exception as e:
+        return {"ok": False, "output": "无法创建目标目录：%s" % e}
+    if not os.path.isdir(dest_parent):
+        return {"ok": False, "output": "目标路径不可用：%s" % dest_parent}
+    if os.path.lexists(final_root):
+        return {"ok": False, "output": "目标数据目录已存在：%s" % final_root}
+    try:
+        _check_space(root, dest_parent)
+    except Exception as e:
+        return {"ok": False, "output": str(e)}
+    stage("正在退出相关微信实例：%s" % "、".join(i["label"] for i in group))
+    names = _quit_instances(group)
+    stage("正在复制聊天数据到新位置 %s（数据量大时可能需要较长时间）..." % final_root)
+    code, out, err = run(["ditto", root, final_root], timeout=None)
+    if code != 0:
+        run(["rm", "-rf", final_root], timeout=120)
+        return {"ok": False, "output": "复制数据失败：%s%s" % (out, err)}
+    stage("正在切换软链接...")
+    try:
+        notes = _switch_group_links(group, final_root)
+    except Exception as e:
+        return {"ok": False, "output": "数据已复制到 %s，但切换软链接失败：%s" % (final_root, e)}
+    return {"ok": True, "output": "搬家完成：\n新数据位置：%s\n已退出实例：%s（操作完成后请重新打开微信）\n%s"
+                                  % (final_root, "、".join(names), "\n".join(notes))}
+
+
+def data_restore(bid, source, stage):
+    inst = find_instance(bid)
+    if not inst:
+        return {"ok": False, "output": "找不到实例：%s" % bid}
+    src = _source_data_root(source)
+    if not src:
+        return {"ok": False, "output": "所选目录不是有效的微信聊天数据目录（应包含 xwechat_files）：%s"
+                                       % _expand_path(source)}
+    root, group = _instances_sharing_root(bid)
+    if os.path.realpath(src) == os.path.realpath(root):
+        return {"ok": False, "output": "所选备份就是当前数据目录，无需恢复"}
+    if os.path.isdir(root) and _is_inside(src, root):
+        return {"ok": False, "output": "不能从当前数据目录内部恢复"}
+    parent = os.path.dirname(root)
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except Exception as e:
+        return {"ok": False, "output": "无法准备恢复目录：%s" % e}
+    try:
+        _check_space(src, parent)
+    except Exception as e:
+        return {"ok": False, "output": str(e)}
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    restored_root = os.path.join(parent, "xwechat_files.restored_%s" % stamp)
+    n = 1
+    while os.path.lexists(restored_root):
+        restored_root = os.path.join(parent, "xwechat_files.restored_%s_%d" % (stamp, n))
+        n += 1
+    stage("正在退出相关微信实例：%s" % "、".join(i["label"] for i in group))
+    names = _quit_instances(group)
+    stage("正在复制备份数据到 %s（数据量大时可能需要较长时间）..." % restored_root)
+    code, out, err = run(["ditto", src, restored_root], timeout=None)
+    if code != 0:
+        run(["rm", "-rf", restored_root], timeout=120)
+        return {"ok": False, "output": "恢复复制失败：%s%s" % (out, err)}
+    stage("正在切换软链接...")
+    try:
+        notes = _switch_group_links(group, restored_root)
+    except Exception as e:
+        return {"ok": False, "output": "数据已复制到 %s，但切换软链接失败：%s" % (restored_root, e)}
+    return {"ok": True, "output": "恢复完成：\n已恢复数据：%s\n当前数据位置：%s\n已退出实例：%s（操作完成后请重新打开微信）\n%s"
+                                  % (src, restored_root, "、".join(names), "\n".join(notes))}
+
+
+def data_link(bid, source, stage):
+    inst = find_instance(bid)
+    if not inst:
+        return {"ok": False, "output": "找不到实例：%s" % bid}
+    src = _source_data_root(source)
+    if not src:
+        return {"ok": False, "output": "所选目录不是有效的微信聊天数据目录（应包含 xwechat_files）：%s"
+                                       % _expand_path(source)}
+    root, group = _instances_sharing_root(bid)
+    if os.path.realpath(src) == os.path.realpath(root):
+        return {"ok": False, "output": "所选目录已经是当前使用的数据目录"}
+    stage("正在退出相关微信实例：%s" % "、".join(i["label"] for i in group))
+    names = _quit_instances(group)
+    stage("正在把软链接指向已有数据目录（不复制数据）...")
+    try:
+        notes = _switch_group_links(group, src)
+    except Exception as e:
+        return {"ok": False, "output": "切换软链接失败：%s" % e}
+    return {"ok": True, "output": "仅链接完成：\n新数据目录：%s\n未复制或修改聊天数据\n已退出实例：%s（操作完成后请重新打开微信）\n%s"
+                                  % (src, "、".join(names), "\n".join(notes))}
+
+
+def run_data_operation(op, bid, path, stage):
+    if op == "backup":
+        return data_backup(bid, path, stage)
+    if op == "move":
+        return data_move(bid, path, stage)
+    if op == "restore":
+        return data_restore(bid, path, stage)
+    if op == "link":
+        return data_link(bid, path, stage)
+    return {"ok": False, "output": "未知操作：%s" % op}
+
+
+def start_job(kind, fn):
+    jid = uuid.uuid4().hex[:12]
+    with JOBS_LOCK:
+        JOBS[jid] = {"id": jid, "kind": kind, "status": "running", "ok": None,
+                     "output": "任务已开始...", "started": time.time()}
+
+    def set_stage(msg):
+        with JOBS_LOCK:
+            if jid in JOBS:
+                JOBS[jid]["output"] = msg
+
+    def worker():
+        try:
+            res = fn(set_stage)
+            with JOBS_LOCK:
+                JOBS[jid].update(status="done", ok=bool(res.get("ok")),
+                                 output=res.get("output", ""))
+        except Exception as e:
+            with JOBS_LOCK:
+                JOBS[jid].update(status="done", ok=False, output="操作异常：%s" % e)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return jid
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -457,6 +761,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(500, "<h1>无法读取 index.html</h1><pre>%s</pre>" % e, "text/html")
         elif path == "/api/status":
             self._send(200, json.dumps(get_status(), ensure_ascii=False))
+        elif path == "/api/job":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            jid = (qs.get("id") or [""])[0]
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+            if not job:
+                self._send(404, json.dumps({"ok": False, "error": "job not found"}, ensure_ascii=False))
+            else:
+                self._send(200, json.dumps({"ok": True, "job": job}, ensure_ascii=False))
         elif path == "/favicon.ico":
             self._send(204, b"", "image/x-icon")
         else:
@@ -510,6 +823,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             app = params.get("path", "")
             result = open_app(app)
             self._send(200, json.dumps(result, ensure_ascii=False))
+        elif path == "/api/data_operation":
+            op = params.get("op", "")
+            bid = params.get("bundle_id", "")
+            target_path = params.get("path", "")
+            if op not in ("backup", "move", "restore", "link"):
+                self._send(400, json.dumps({"ok": False, "output": "非法操作：%s" % op}, ensure_ascii=False))
+                return
+            if not bid or not str(target_path).strip():
+                self._send(400, json.dumps({"ok": False, "output": "请选择微信实例并填写/选择目录"}, ensure_ascii=False))
+                return
+            jid = start_job(op, lambda stage: run_data_operation(op, bid, target_path, stage))
+            self._send(200, json.dumps({"ok": True, "job": jid, "output": "任务已开始..."}, ensure_ascii=False))
+        elif path == "/api/choose_folder":
+            prompt = params.get("prompt") or "选择目录"
+            prompt = prompt.replace("\\", "\\\\").replace('"', '\\"')
+            script = 'POSIX path of (choose folder with prompt "%s")' % prompt
+            code, out, err = run(["osascript", "-e", script], timeout=300)
+            if code == 0 and out.strip():
+                self._send(200, json.dumps({"ok": True, "path": out.strip()}, ensure_ascii=False))
+            else:
+                self._send(200, json.dumps({"ok": False, "output": "未选择目录"}, ensure_ascii=False))
         else:
             self._send(404, json.dumps({"error": "not found"}, ensure_ascii=False))
 
