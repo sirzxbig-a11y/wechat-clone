@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 
@@ -365,6 +366,81 @@ def resign_all():
     res = update_all_clones()
     combined = (output + "\n" + res.get("output", "")).strip()
     return {"ok": bool(res.get("ok")), "code": res.get("code", 0), "output": combined}
+
+
+WECHAT_APP_ID = "836500024"
+WECHAT_LOOKUP_URL = "https://itunes.apple.com/lookup?id=%s&entity=macSoftware&country=cn" % WECHAT_APP_ID
+
+
+def _version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "0"))
+
+
+def fetch_latest_wechat():
+    req = urllib.request.Request(WECHAT_LOOKUP_URL, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    for r in data.get("results", []):
+        if r.get("bundleId") == MAIN_BUNDLE or str(r.get("trackId")) == WECHAT_APP_ID:
+            return r.get("version"), r.get("trackViewUrl") or "https://apps.apple.com/cn/app/id%s" % WECHAT_APP_ID
+    raise RuntimeError("App Store 查询结果为空")
+
+
+def update_all_to_latest(stage):
+    """检查 App Store 最新版；需要时引导更新主微信，然后重签并同步所有实例。"""
+    current = plist_get(MAIN_APP, "CFBundleShortVersionString") or "?"
+    stage("正在查询 App Store 上的微信最新版本（当前主微信 v%s）..." % current)
+    try:
+        latest, view_url = fetch_latest_wechat()
+    except Exception as e:
+        return {"ok": False, "output": "查询 App Store 最新版本失败：%s\n你可以稍后再试，或先点「一键重签全部」。" % e}
+    stage("当前主微信 v%s，App Store 最新版 v%s" % (current, latest))
+    need_update = _version_tuple(current) < _version_tuple(latest)
+    if need_update:
+        inst = find_instance(MAIN_BUNDLE)
+        if inst:
+            stage("发现新版本 v%s，正在退出主微信..." % latest)
+            _quit_instances([inst])
+        mas = None
+        for p in ("/opt/homebrew/bin/mas", "/usr/local/bin/mas", shutil.which("mas") or ""):
+            if p and os.path.isfile(p) and os.access(p, os.X_OK):
+                mas = p
+                break
+        if mas:
+            stage("发现新版本 v%s，正在通过 mas 请求 App Store 更新..." % latest)
+            code, out, err = run([mas, "upgrade", WECHAT_APP_ID], timeout=300)
+            if code != 0:
+                stage("mas 更新失败：%s\n改用打开 App Store 更新页面..." % ((err or out).strip()[:200]))
+                mas = None
+        if not mas:
+            stage("发现新版本 v%s，正在打开 App Store 更新页面，请在 App Store 点击更新微信..." % latest)
+            run(["open", "macappstore://showUpdatesPage"], timeout=30)
+        start = time.time()
+        deadline = start + 600
+        last_notice = 0
+        updated = False
+        while time.time() < deadline:
+            time.sleep(3)
+            cur = plist_get(MAIN_APP, "CFBundleShortVersionString") or "?"
+            if _version_tuple(cur) >= _version_tuple(latest):
+                updated = True
+                break
+            waited = int(time.time() - start)
+            if waited - last_notice >= 15:
+                last_notice = waited
+                stage("等待 App Store 完成更新（当前 v%s，目标 v%s）...\n请在 App Store 页面点击「更新」微信；已等待 %d 秒（最多 600 秒）"
+                      % (cur, latest, waited))
+        if not updated:
+            return {"ok": False, "output": "等待 App Store 更新超时（当前 v%s，最新 v%s）。\n请在 App Store 中完成微信更新后，再点击一次「更新全部到最新版」或「一键重签全部」。"
+                                          % (plist_get(MAIN_APP, "CFBundleShortVersionString") or "?", latest)}
+        time.sleep(2)
+        stage("主微信已更新到 v%s，正在重签主微信并同步工作微信和所有多开副本..." % latest)
+    else:
+        stage("主微信已是最新版本 v%s，正在重签并同步所有微信副本..." % current)
+    res = resign_all()
+    final_ver = plist_get(MAIN_APP, "CFBundleShortVersionString") or current
+    head = "版本检查：当前主微信 v%s，App Store 最新版 v%s\n" % (final_ver, latest)
+    return {"ok": res.get("ok"), "code": res.get("code", 0), "output": (head + res.get("output", "")).strip()}
 
 
 def rollback(which):
@@ -932,6 +1008,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             result = rebuild_missing(bid, params.get("name"))
             result["status"] = get_status()
             self._send(200, json.dumps(result, ensure_ascii=False))
+        elif path == "/api/update_all":
+            jid = start_job("update_all", lambda stage: update_all_to_latest(stage))
+            self._send(200, json.dumps({"ok": True, "job": jid, "output": "正在检查 App Store 最新版本..."}, ensure_ascii=False))
         elif path == "/api/data_operation":
             op = params.get("op", "")
             bid = params.get("bundle_id", "")

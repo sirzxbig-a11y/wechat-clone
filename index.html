@@ -327,9 +327,10 @@
   </section>
 
   <section class="card">
-    <div class="card-h"><div class="ico">🛠️</div><div><h2>操作</h2><div class="desc">更新完微信后，点「一键重签全部」即可同步更新重签主微信、工作微信和所有多开副本</div></div></div>
+    <div class="card-h"><div class="ico">🛠️</div><div><h2>操作</h2><div class="desc">点「更新全部到最新版」：自动检查 App Store 最新版；需要时引导更新主微信，完成后自动重签并同步工作微信和所有多开副本</div></div></div>
     <div class="btns">
-      <button class="btn primary" onclick="action('all')">一键重签全部（主微信 + 工作微信 + 所有多开）</button>
+      <button class="btn primary" onclick="updateAllWeChat()">更新全部到最新版（检查 App Store + 重签同步）</button>
+      <button class="btn ghost" onclick="action('all')">仅一键重签全部（不检查版本）</button>
       <div class="btn-row">
         <button class="btn ghost" onclick="action('both')">只重签主微信 + 工作微信</button>
         <button class="btn ghost" onclick="action('clones')">只更新所有多开副本</button>
@@ -343,7 +344,7 @@
         <button class="btn ghost" onclick="rollback('work')">回滚工作微信</button>
       </div>
     </div>
-    <div class="hint">只在本机 <code>127.0.0.1</code> 运行，不对外网开放。更新多开副本只会替换应用本体并重签，<b>不会改动聊天数据和软链接</b>。</div>
+    <div class="hint">只在本机 <code>127.0.0.1</code> 运行，不对外网开放。更新多开副本只会替换应用本体并重签，<b>不会改动聊天数据和软链接</b>。若主微信需要更新，会在 App Store 打开更新页面，需要你在 App Store 点击更新/完成验证；工具最多等待 10 分钟并自动继续。</div>
   </section>
 
   <section class="card">
@@ -618,6 +619,33 @@ async function action(mode){
     const j = await r.json();
     $('log').innerHTML = fmtLog(j.output || '(无输出)');
     if (j.status) applyStatus(j.status);
+  } catch (e) {
+    $('log').innerHTML = '<span class="err">请求失败：' + esc(e.message) + '</span>';
+  } finally {
+    setBusy(false);
+    refresh();
+  }
+}
+
+async function updateAllWeChat(){
+  const yes = await askConfirm('更新全部到最新版',
+    '将先查询 App Store 上的微信最新版本。\n\n' +
+    '如果主微信有新版本，会自动退出主微信并打开 App Store 更新页面；请在 App Store 里点击更新微信（可能需要 Apple ID 验证）。\n\n' +
+    '更新完成后工具会自动重签主微信，并把工作微信和所有多开副本同步到最新版（最多等待 10 分钟）。\n\n是否继续？');
+  if (!yes) return;
+  setBusy(true);
+  $('log').innerHTML = '正在检查 App Store 最新版本…';
+  try {
+    const r = await fetch('/api/update_all', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: '{}'
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      $('log').innerHTML = fmtLog(j.output || '启动失败');
+      return;
+    }
+    await waitJob(j.job);
   } catch (e) {
     $('log').innerHTML = '<span class="err">请求失败：' + esc(e.message) + '</span>';
   } finally {
