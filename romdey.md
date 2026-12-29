@@ -2,6 +2,7 @@
 
 一个纯本地的微信重签工具，点按钮即可完成，不用敲命令。
 界面参考了 `multiChat` / `moveChat` 那类工具的卡片风格。
+界面采用 Apple 毛玻璃风格（macOS `NSVisualEffectView` + 半透明卡片）与飞书配色（主色 `#3370FF`）。
 
 ## 下载现成 App
 

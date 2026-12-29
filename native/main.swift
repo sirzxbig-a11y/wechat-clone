@@ -105,20 +105,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func buildWindow() {
         let rect = NSRect(x: 0, y: 0, width: 620, height: 860)
         window = NSWindow(contentRect: rect,
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         window.title = "微信双开重签工具"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        if #available(macOS 11.0, *) {
+            window.titlebarSeparatorStyle = .none
+        }
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
         window.minSize = NSSize(width: 520, height: 600)
         window.center()
         window.isReleasedWhenClosed = false
 
+        let effectView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height))
+        effectView.material = .underWindowBackground
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.autoresizingMask = [.width, .height]
+
         let config = WKWebViewConfiguration()
-        webView = WKWebView(frame: rect, configuration: config)
+        webView = WKWebView(frame: effectView.bounds, configuration: config)
         webView.uiDelegate = self
+        webView.autoresizingMask = [.width, .height]
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = .clear
+        effectView.addSubview(webView)
+        window.contentView = effectView
         if let url = URL(string: "http://127.0.0.1:\(port)/") {
             webView.load(URLRequest(url: url))
         }
-        window.contentView = webView
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
